@@ -1084,33 +1084,68 @@ static void new_symbol(void)
 static JSClassID plain_repro_class_id;
 static JSClassID callable_repro_class_id;
 
+// Opaque carried on the constructor's JS object, mirroring rquickjs's
+// ClassCell<RustFunction>. The actual call dispatches through a function
+// pointer stored in the opaque, just like rquickjs's vtable.
+typedef JSValue (*ReproUserFn)(JSContext *ctx, JSValueConst this_val,
+                               int argc, JSValueConst *argv);
+
+typedef struct ReproOpaque {
+    ReproUserFn fn;
+} ReproOpaque;
+
+static JSValue plain_repro_user_fn(JSContext *ctx, JSValueConst this_val,
+                                   int argc, JSValueConst *argv)
+{
+    (void)ctx;
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    // The actual Rust user function would build and return a class
+    // instance here. We just signal success; the constructor wrapper
+    // builds the instance object itself, mirroring how rquickjs's
+    // Class::instance is invoked through IntoJs after f.call().
+    return JS_NewInt32(ctx, 0);
+}
+
+static void callable_repro_finalizer(JSRuntime *rt, JSValueConst val)
+{
+    (void)rt;
+    void *p = JS_GetOpaque(val, callable_repro_class_id);
+    if (p)
+        free(p);
+}
+
 static JSValue callable_repro_call(JSContext *ctx, JSValueConst func_obj,
                                    JSValueConst this_val, int argc,
                                    JSValueConst *argv, int flags)
 {
-    (void)argc;
-    (void)argv;
     JSValue proto;
     JSValue inst;
+    ReproOpaque *op;
 
-    if (flags & JS_CALL_FLAG_CONSTRUCTOR) {
-        // Mirror rquickjs's Constructor::new_class:
-        //   - read func.prototype if `this_val` (= new.target) is a function,
-        //     else fall back to the cached plain prototype.
-        if (JS_IsFunction(ctx, this_val)) {
-            proto = JS_GetPropertyStr(ctx, this_val, "prototype");
-            if (JS_IsException(proto))
-                return JS_EXCEPTION;
-        } else {
-            proto = JS_GetClassProto(ctx, plain_repro_class_id);
-        }
-    } else {
+    if (!(flags & JS_CALL_FLAG_CONSTRUCTOR))
         return JS_ThrowTypeError(ctx, "only callable as a constructor");
+
+    op = JS_GetOpaque(func_obj, callable_repro_class_id);
+    if (!op)
+        return JS_ThrowTypeError(ctx, "missing opaque");
+
+    // Mirror rquickjs's Constructor::new_class: read func.prototype if
+    // `this_val` (= new.target for constructor calls) is a function,
+    // else fall back to the cached plain prototype.
+    if (JS_IsFunction(ctx, this_val)) {
+        proto = JS_GetPropertyStr(ctx, this_val, "prototype");
+        if (JS_IsException(proto))
+            return JS_EXCEPTION;
+    } else {
+        proto = JS_GetClassProto(ctx, plain_repro_class_id);
     }
 
-    // Mirror rquickjs's `Class::instance`: create the instance with the
-    // cached plain prototype + plain class id, then explicitly
-    // JS_SetPrototype to the prototype we just resolved above.
+    // Mirror Class::instance: allocate the instance against the cached
+    // plain prototype + plain class id, then JS_SetPrototype to the proto
+    // we resolved above (no-op if they are the same JS object, an actual
+    // shape change otherwise).
     JSValue plain_proto = JS_GetClassProto(ctx, plain_repro_class_id);
     inst = JS_NewObjectProtoClass(ctx, plain_proto, plain_repro_class_id);
     JS_FreeValue(ctx, plain_proto);
@@ -1125,6 +1160,17 @@ static JSValue callable_repro_call(JSContext *ctx, JSValueConst func_obj,
         return JS_EXCEPTION;
     }
     JS_FreeValue(ctx, proto);
+
+    // Dispatch through the opaque-stored function pointer (the rquickjs
+    // pattern). The result of the user fn is discarded since the
+    // wrapper returns the freshly-constructed instance.
+    JSValue uret = op->fn(ctx, this_val, argc, argv);
+    if (JS_IsException(uret)) {
+        JS_FreeValue(ctx, inst);
+        return JS_EXCEPTION;
+    }
+    JS_FreeValue(ctx, uret);
+
     return inst;
 }
 
@@ -1158,12 +1204,13 @@ static void custom_class_constructor_repro(void)
 
     JSClassDef callable_def = (JSClassDef){
         .class_name = "CallableRepro",
+        .finalizer = callable_repro_finalizer,
         .call = callable_repro_call,
     };
     res = JS_NewClass(rt, callable_repro_class_id, &callable_def);
     assert(res == 0);
 
-    // Build the prototype object with an accessor `value` that returns 5.
+    // Build the prototype object with an accessor `value` returning 5.
     JSValue proto = JS_NewObject(ctx);
     assert(JS_IsObject(proto));
     JSAtom value_atom = JS_NewAtom(ctx, "value");
@@ -1173,13 +1220,12 @@ static void custom_class_constructor_repro(void)
     assert(res >= 0);
     JS_FreeAtom(ctx, value_atom);
 
-    // Cache the prototype on the runtime via JS_SetClassProto so the
-    // callable's call function can fetch it via JS_GetClassProto.
+    // Cache the prototype so the call function can fetch it.
     JS_SetClassProto(ctx, plain_repro_class_id, JS_DupValue(ctx, proto));
 
-    // Build the constructor function: a JS_NewObjectProtoClass against
-    // Function.prototype + the callable class id, with the constructor
-    // bit set, then JS_SetConstructor to wire it to the prototype.
+    // Build the constructor: callable class instance with Function.prototype
+    // as its [[Prototype]], an opaque payload, .name = "TestRepro", and the
+    // constructor bit set.
     JSValue global = JS_GetGlobalObject(ctx);
     JSValue function_ctor = JS_GetPropertyStr(ctx, global, "Function");
     JSValue function_proto = JS_GetPropertyStr(ctx, function_ctor, "prototype");
@@ -1188,6 +1234,12 @@ static void custom_class_constructor_repro(void)
     JS_FreeValue(ctx, function_proto);
     JS_FreeValue(ctx, function_ctor);
     assert(JS_IsObject(ctor));
+
+    ReproOpaque *op = malloc(sizeof(*op));
+    assert(op != NULL);
+    op->fn = plain_repro_user_fn;
+    res = JS_SetOpaque(ctor, op);
+    assert(res == 0);
 
     res = JS_DefinePropertyValueStr(ctx, ctor, "name",
                                     JS_NewString(ctx, "TestRepro"),
@@ -1202,16 +1254,26 @@ static void custom_class_constructor_repro(void)
     assert(res >= 0);
     JS_FreeValue(ctx, global);
 
-    // Now exercise the rquickjs-style contract: the prototype chain of a
-    // freshly-constructed instance must include TestRepro.prototype, and
-    // the inherited accessor must work.
+    // The asserts below pin the contract that breaks for rquickjs only on
+    // x86_64-pc-windows-gnu doctest binaries against quickjs-ng 14892f8.
     JSValue r;
 
+    // Sanity: the constructor function's name and prototype slot were wired up.
+    r = eval(ctx, "TestRepro.name === 'TestRepro' && "
+                  "TestRepro.prototype !== Object.prototype && "
+                  "typeof TestRepro === 'function'");
+    assert(!JS_IsException(r));
+    assert(JS_VALUE_GET_BOOL(r) == true);
+    JS_FreeValue(ctx, r);
+
+    // The instance's prototype chain must include TestRepro.prototype as
+    // the immediate [[Prototype]].
     r = eval(ctx, "Object.getPrototypeOf(new TestRepro()) === TestRepro.prototype");
     assert(!JS_IsException(r));
     assert(JS_VALUE_GET_BOOL(r) == true);
     JS_FreeValue(ctx, r);
 
+    // The accessor on the prototype must be reachable from the instance.
     r = eval(ctx, "new TestRepro().value");
     assert(!JS_IsException(r));
     int32_t v = -1;
@@ -1220,12 +1282,13 @@ static void custom_class_constructor_repro(void)
     assert(v == 5);
     JS_FreeValue(ctx, r);
 
+    // The instance's [[Prototype]] must be a plain object, not a function.
+    // This is the actual symptom in rquickjs: proto reads back as
+    // `Object.prototype.toLocaleString` (which is typeof === 'function').
     r = eval(ctx, "typeof Object.getPrototypeOf(new TestRepro())");
     assert(!JS_IsException(r));
     const char *s = JS_ToCString(ctx, r);
     assert(s != NULL);
-    // Must be "object" — the rquickjs Windows-gnu doctest regression
-    // surfaces here as proto being a *function* ("toLocaleString").
     assert(!strcmp(s, "object"));
     JS_FreeCString(ctx, s);
     JS_FreeValue(ctx, r);
