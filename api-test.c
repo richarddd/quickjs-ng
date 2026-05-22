@@ -1069,6 +1069,171 @@ static void new_symbol(void)
     JS_FreeRuntime(rt);
 }
 
+// Reproducer for an issue first observed via rquickjs's macro doctest on
+// x86_64-pc-windows-gnu against quickjs-ng commit 14892f8 ("Implement
+// explicit resource management"): `Object.getPrototypeOf(new C(...))`
+// returns `Object.prototype.toLocaleString` instead of `C.prototype` when
+// `C` is a constructor implemented as a callable class instance whose
+// JSClassCall returns an instance allocated with JS_NewObjectProtoClass
+// against a custom plain class id. The same Rust code in a regular cargo
+// test binary (NOT a rustdoc-doctest binary) on the same Windows-gnu
+// runner returns the correct prototype, so the symptom may need a
+// specific link/build mode to reproduce. This test mirrors the C-level
+// shape rquickjs sets up so we can run it as part of upstream's MinGW CI
+// and see whether quickjs reproduces it standalone.
+static JSClassID plain_repro_class_id;
+static JSClassID callable_repro_class_id;
+
+static JSValue callable_repro_call(JSContext *ctx, JSValueConst func_obj,
+                                   JSValueConst this_val, int argc,
+                                   JSValueConst *argv, int flags)
+{
+    (void)argc;
+    (void)argv;
+    JSValue proto;
+    JSValue inst;
+
+    if (flags & JS_CALL_FLAG_CONSTRUCTOR) {
+        // Mirror rquickjs's Constructor::new_class:
+        //   - read func.prototype if `this_val` (= new.target) is a function,
+        //     else fall back to the cached plain prototype.
+        if (JS_IsFunction(ctx, this_val)) {
+            proto = JS_GetPropertyStr(ctx, this_val, "prototype");
+            if (JS_IsException(proto))
+                return JS_EXCEPTION;
+        } else {
+            proto = JS_GetClassProto(ctx, plain_repro_class_id);
+        }
+    } else {
+        return JS_ThrowTypeError(ctx, "only callable as a constructor");
+    }
+
+    // Mirror rquickjs's `Class::instance`: create the instance with the
+    // cached plain prototype + plain class id, then explicitly
+    // JS_SetPrototype to the prototype we just resolved above.
+    JSValue plain_proto = JS_GetClassProto(ctx, plain_repro_class_id);
+    inst = JS_NewObjectProtoClass(ctx, plain_proto, plain_repro_class_id);
+    JS_FreeValue(ctx, plain_proto);
+    if (JS_IsException(inst)) {
+        JS_FreeValue(ctx, proto);
+        return JS_EXCEPTION;
+    }
+
+    if (JS_SetPrototype(ctx, inst, proto) < 0) {
+        JS_FreeValue(ctx, proto);
+        JS_FreeValue(ctx, inst);
+        return JS_EXCEPTION;
+    }
+    JS_FreeValue(ctx, proto);
+    return inst;
+}
+
+static JSValue plain_repro_get_value(JSContext *ctx, JSValueConst this_val,
+                                     int argc, JSValueConst *argv)
+{
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    return JS_NewInt32(ctx, 5);
+}
+
+static void custom_class_constructor_repro(void)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    int res;
+
+    // Allocate two custom class ids: one plain (for instances), one
+    // callable (for the constructor function itself).
+    plain_repro_class_id = 0;
+    callable_repro_class_id = 0;
+    JS_NewClassID(rt, &plain_repro_class_id);
+    JS_NewClassID(rt, &callable_repro_class_id);
+
+    JSClassDef plain_def = (JSClassDef){
+        .class_name = "PlainRepro",
+    };
+    res = JS_NewClass(rt, plain_repro_class_id, &plain_def);
+    assert(res == 0);
+
+    JSClassDef callable_def = (JSClassDef){
+        .class_name = "CallableRepro",
+        .call = callable_repro_call,
+    };
+    res = JS_NewClass(rt, callable_repro_class_id, &callable_def);
+    assert(res == 0);
+
+    // Build the prototype object with an accessor `value` that returns 5.
+    JSValue proto = JS_NewObject(ctx);
+    assert(JS_IsObject(proto));
+    JSAtom value_atom = JS_NewAtom(ctx, "value");
+    JSValue getter = JS_NewCFunction(ctx, plain_repro_get_value, "get value", 0);
+    res = JS_DefinePropertyGetSet(ctx, proto, value_atom, getter, JS_UNDEFINED,
+                                  JS_PROP_CONFIGURABLE);
+    assert(res >= 0);
+    JS_FreeAtom(ctx, value_atom);
+
+    // Cache the prototype on the runtime via JS_SetClassProto so the
+    // callable's call function can fetch it via JS_GetClassProto.
+    JS_SetClassProto(ctx, plain_repro_class_id, JS_DupValue(ctx, proto));
+
+    // Build the constructor function: a JS_NewObjectProtoClass against
+    // Function.prototype + the callable class id, with the constructor
+    // bit set, then JS_SetConstructor to wire it to the prototype.
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue function_ctor = JS_GetPropertyStr(ctx, global, "Function");
+    JSValue function_proto = JS_GetPropertyStr(ctx, function_ctor, "prototype");
+    JSValue ctor = JS_NewObjectProtoClass(ctx, function_proto,
+                                          callable_repro_class_id);
+    JS_FreeValue(ctx, function_proto);
+    JS_FreeValue(ctx, function_ctor);
+    assert(JS_IsObject(ctor));
+
+    res = JS_DefinePropertyValueStr(ctx, ctor, "name",
+                                    JS_NewString(ctx, "TestRepro"),
+                                    JS_PROP_CONFIGURABLE);
+    assert(res >= 0);
+    JS_SetConstructorBit(ctx, ctor, true);
+    res = JS_SetConstructor(ctx, ctor, proto);
+    assert(res == 0);
+    JS_FreeValue(ctx, proto);
+
+    res = JS_SetPropertyStr(ctx, global, "TestRepro", ctor);
+    assert(res >= 0);
+    JS_FreeValue(ctx, global);
+
+    // Now exercise the rquickjs-style contract: the prototype chain of a
+    // freshly-constructed instance must include TestRepro.prototype, and
+    // the inherited accessor must work.
+    JSValue r;
+
+    r = eval(ctx, "Object.getPrototypeOf(new TestRepro()) === TestRepro.prototype");
+    assert(!JS_IsException(r));
+    assert(JS_VALUE_GET_BOOL(r) == true);
+    JS_FreeValue(ctx, r);
+
+    r = eval(ctx, "new TestRepro().value");
+    assert(!JS_IsException(r));
+    int32_t v = -1;
+    res = JS_ToInt32(ctx, &v, r);
+    assert(res == 0);
+    assert(v == 5);
+    JS_FreeValue(ctx, r);
+
+    r = eval(ctx, "typeof Object.getPrototypeOf(new TestRepro())");
+    assert(!JS_IsException(r));
+    const char *s = JS_ToCString(ctx, r);
+    assert(s != NULL);
+    // Must be "object" — the rquickjs Windows-gnu doctest regression
+    // surfaces here as proto being a *function* ("toLocaleString").
+    assert(!strcmp(s, "object"));
+    JS_FreeCString(ctx, s);
+    JS_FreeValue(ctx, r);
+
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(void)
 {
     cfunctions();
@@ -1090,5 +1255,6 @@ int main(void)
     immutable_array_buffer();
     get_uint8array();
     new_symbol();
+    custom_class_constructor_repro();
     return 0;
 }
